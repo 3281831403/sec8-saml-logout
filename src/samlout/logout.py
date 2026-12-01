@@ -3,7 +3,7 @@
 A service provider sends a signed LogoutRequest naming the session indexes it
 wants terminated. The identity provider checks the destination, issuer,
 audience and freshness of every message, verifies the signature over a
-canonical form whose session indexes are sorted, records the request as
+canonical form whose session indexes are de-duplicated and sorted, records the request as
 pending and only terminates the sessions when the matching LogoutResponse
 arrives. Replayed messages, mismatched providers and stale messages are refused
 without touching the session table.
@@ -42,7 +42,7 @@ def parse_message(value):
     sessions = value.get("session_indexes", [])
     if not isinstance(sessions, (list, tuple)):
         raise ValueError("session indexes must be a sequence")
-    if kind == "LogoutResponse" and not sessions:
+    if kind == "LogoutRequest" and not sessions:
         raise ValueError("a logout request needs a session index")
     if len(sessions) > MAX_SESSIONS:
         raise ValueError("too many session indexes")
@@ -79,7 +79,8 @@ def check_message(message, policy):
     if not isinstance(endpoint, str) or not endpoint:
         raise ValueError("policy needs an endpoint")
     destination = str(message.get("destination", ""))
-    if destination != endpoint:
+    # Fold trailing slashes on both sides before the verbatim comparison.
+    if destination.rstrip("/") != endpoint.rstrip("/"):
         return {"ok": False, "reason": "destination"}
     issuers = policy.get("issuers", ())
     if not isinstance(issuers, (list, tuple)):
@@ -87,12 +88,17 @@ def check_message(message, policy):
     if message.get("issuer") not in issuers:
         return {"ok": False, "reason": "issuer"}
     audiences = message.get("audiences", ())
-    if not audiences or audiences[0] != policy.get("audience"):
+    policy_audience = policy.get("audience")
+    # The policy audience may match any entry; position is irrelevant and a
+    # non-array / empty audience never matches.
+    if not isinstance(audiences, (list, tuple)) or policy_audience not in audiences:
         return {"ok": False, "reason": "audience"}
     now = policy.get("now", 0)
     if isinstance(now, bool) or not isinstance(now, int):
         raise ValueError("policy now must be an integer")
-    if message.get("not_on_or_after") < now:
+    # not_on_or_after is the closed upper bound: equality with now is already
+    # expired, so validity requires the expiry to be strictly greater than now.
+    if message.get("not_on_or_after") <= now:
         return {"ok": False, "reason": "expired"}
     return {"ok": True, "reason": None}
 
@@ -108,7 +114,8 @@ def canonical_message(message):
             str(message.get("issuer")),
             str(message.get("destination")),
             str(message.get("not_on_or_after")),
-            ",".join(message.get("session_indexes", ())),
+            # Session indexes are de-duplicated and sorted before joining.
+            ",".join(sorted(set(message.get("session_indexes", ())))),
         )
     )
 
@@ -137,7 +144,9 @@ def digest_event(record):
     """Fold one logout event into a stable digest."""
     if not isinstance(record, Mapping):
         raise ValueError("record must be a mapping")
-    canonical = json.dumps(dict(record))
+    # Compact JSON with keys sorted (no whitespace), then SHA-256 and the
+    # first 32 hex characters.
+    canonical = json.dumps(dict(record), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
@@ -175,9 +184,11 @@ def process(message, policy, state):
         return _fail(verdict["reason"])
     checks = check_message(parsed, policy)
     if not checks["ok"]:
-        stats["requests"] += 1
+        # A check-stage failure is a refusal: only the refusal counter moves.
+        stats["refused"] += 1
         return _fail(checks["reason"])
-    if parsed["id"] in seen and seen[parsed["id"]] == "complete":
+    # Any identifier already seen is a replay, regardless of its prior outcome.
+    if parsed["id"] in seen:
         stats["refused"] += 1
         return _fail("replay")
     if parsed["type"] == "LogoutResponse":
@@ -186,13 +197,16 @@ def process(message, policy, state):
             stats["refused"] += 1
             return _fail("pending")
         record = pending[token]
-        if record["sp"] != parsed["issuer"] and parsed.get("status") == "Requester":
+        # The response issuer must match the issuer of the request it answers;
+        # otherwise the two messages do not belong to the same provider.
+        if record["sp"] != parsed["issuer"]:
             stats["refused"] += 1
             return _fail("sp")
         for index in record["sessions"]:
             if index not in terminated:
                 terminated[index] = record["sp"]
-        pending[token] = record
+        # Matching succeeds: remove the pending item and count the response.
+        del pending[token]
         stats["responses"] += 1
         outcome = "complete"
     else:
